@@ -56,11 +56,11 @@ For agents editing or operating this repo. The tool only reads env0 data (throug
 
 The report needs the **Go-based env0 CLI, version 2.7.0 or newer**: `brew install env0/tap/env0`, or `npm install -g @env0/cli@2.7.2` (pin an explicit version). npm footguns:
 
-- `@env0/cli@latest` is the **deprecated Node 1.x** (deploy-only; it has no `environment list`). A bare `npm install -g @env0/cli` installs that.
+- `@env0/cli@latest` is the **deprecated Node 1.x** (deploy-only; it has neither `environment list` nor the `api` passthrough this tool relies on). A bare `npm install -g @env0/cli` installs that.
 - `npm update -g @env0/cli` **downgrades** a 2.x install back to 1.x.
 - An npm global is **frozen at install time** and never auto-upgrades, so `@2` installed long ago stays on an old 2.x.
 
-**Why the version matters:** older 2.x CLIs embed a fat `latestDeploymentLog` object in every `environment list` record. For a large org that pushes the single `environment list` response past env0's 6 MB API cap; the CLI exits 2 (`user_input`) and the build fails with "The response is larger than the 6 MB limit" — which does not look like a version problem. Current 2.7.x returns slim records (`latestDeployment: { id, status }`), a few hundred KB for the whole org. **If a scheduled run fails on the 6 MB error, check `env0 version` in the environment and upgrade the CLI.** `ENV0_BIN` overrides the binary path.
+**Why 2.x:** the tool reads the environment list through `env0 api` (a raw REST passthrough that only the Go 2.x CLI has) and uses `deployment get`, `template get`, and `project list`. It deliberately does **not** use `environment list --all`: in the Claude Code cloud environment that command's `--all` path pulls the fat `latestDeploymentLog` field and overflows env0's 6 MB per-response cap, failing with exit 2 (`user_input`) and "The response is larger than the 6 MB limit" — a failure that does not look like an environment problem. The same command works fine run directly; the overflow is specific to the cloud egress path, and no local repro is possible because the `/environments` endpoint caps every response at 100 records (~0.44 MB fat). The raw `/environments` call excludes the fat field and pages explicitly, so each response is ~120 KB and the cap is never hit anywhere. See **How data is collected**. `ENV0_BIN` overrides the binary path.
 
 ### Dependencies
 
@@ -89,7 +89,7 @@ All values that differ between runs come from environment variables; none are st
 |---|---|
 | `0` | Report built |
 | `2` | env0 authentication failure |
-| `3` | Data incomplete: the environment list was truncated, or more than 10% of per-environment lookups failed |
+| `3` | Data incomplete: the environment list could not be fetched completely, or more than 10% of per-environment lookups failed |
 | `1` | Anything else (configuration error, CLI missing or too old, compile failure, …) |
 
 On failure a single reason line goes to stderr. The tool never prints environment variables or request headers.
@@ -98,7 +98,7 @@ On failure a single reason line goes to stderr. The tool never prints environmen
 
 Read-only CLI calls, each spawned with an argument array (never through a shell):
 
-1. `env0 environment list --all -o compact --organization <id>` — one call. Exit 3 if `page.truncated` is true. The result is filtered to **active** environments (`isArchived` false and `status` not `INACTIVE`); archived and inactive ones are dropped and never reported. `environment list` does not return workflow sub-environments, so they are out of scope.
+1. `env0 api "/environments?organizationId=<id>&limit=100&offset=<n>&excludeFields=latestDeploymentLog"` — read-only GETs, paged 100 at a time until a page returns fewer than 100 rows (exit 3 if a page is not an array, or if paging does not terminate). `excludeFields=latestDeploymentLog` drops the fat field that makes `environment list --all` overflow the 6 MB cap (see the CLI section). Each raw record is projected to `{ id, name, projectId, status, isArchived, latestDeployment: { id } }`, mapping `latestDeploymentLogId` to `latestDeployment.id`. The result is filtered to **active** environments (`isArchived` false and `status` not `INACTIVE`); archived and inactive ones are dropped and never reported. The `/environments` endpoint does not return workflow sub-environments, so they are out of scope.
 2. `env0 project list --organization <id>` — one call, to resolve project names and parents. On failure, project IDs are shown and a warning is added.
 3. `env0 deployment get <latestDeployment.id>` — one per active environment, five at a time, with one retry on a transient error.
 4. `env0 template get <templateId>` — only for deployments with no revision of their own, five at a time.
@@ -109,22 +109,22 @@ An org with ~170 active environments takes roughly 20–25 seconds.
 
 ### Record shapes the report depends on
 
-The CLI wraps every response in `{ "apiVersion": "0.1", "data": ... }`; list commands add `"page": { "truncated": false }`. The report reads the **slim** 2.x record shapes:
+The CLI commands wrap every response in `{ "apiVersion": "0.1", "data": ... }`; `env0 api` returns the endpoint's raw body instead (for `/environments`, a bare array). The report reads the **slim** 2.x record shapes:
 
-- `environment list` entry: `{ id, name, projectId, status, isArchived, latestDeployment: { id, status } }`. An older CLI's fat `latestDeploymentLog` per record is the 6 MB trap described above.
+- `/environments` entry (raw array from `env0 api`, not an envelope): with `excludeFields=latestDeploymentLog` the report reads `{ id, name, projectId, status, isArchived, latestDeploymentLogId }` and maps `latestDeploymentLogId` → `latestDeployment.id`. There is no deployment status on this slim record; the status comes from `deployment get`. The excluded `latestDeploymentLog` field is the 6 MB trap described above.
 - `deployment get`: `{ id, status, type, blueprintId, blueprintRevision, createdAt, finishedAt }`. `blueprintRevision` is **omitted** when unset (`null` and `""` are treated the same). `type` is `deploy` or `destroy`.
 - `template get`: `{ id, revision }` — used only when a deployment has no revision of its own.
 - `project list` entry: `{ id, name, parentProjectId }` — shown as `parent / child`, since sub-project names repeat across parents.
 
 ### Safety
 
-- Runs only an allowlist of read commands (`environment list`, `project list`, `deployment get`, `template get`) and refuses anything else, even if the API key could do more.
+- Runs only an allowlist of read CLI commands (`project list`, `deployment get`, `template get`) plus read-only GETs through `env0 api` to the `/environments` endpoint. Any other `api` path is refused, and no method flag is ever passed, so it can only ever GET. It refuses anything else, even if the API key could do more.
 - Never reads, prints or logs credentials or environment variables. Every API string is HTML-escaped before it goes into markup; the email loads no external fonts, images or scripts.
 
 ### Layout
 
 ```
-src/collect.mjs    env0 CLI calls (spawned without a shell), envelope parsing, active-env filter, exit codes
+src/collect.mjs    env0 reads, one function per read (listEnvironments via `env0 api`; listProjects/getDeployment/getTemplate via CLI), spawned without a shell; envelope/array parsing, active-env filter, exit codes
 src/classify.mjs   pure classification into the three sections
 src/render.mjs     MJML generation, compile (strict validation), size guard, plain text
 src/format.mjs     escaping, durations, relative ages, dates

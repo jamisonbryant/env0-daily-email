@@ -13,5 +13,9 @@ if (mode === 'garbage') {
   process.stdout.write('not json');
   process.exit(0);
 }
+if (mode === 'api-array') {
+  process.stdout.write(JSON.stringify([{ id: 'raw-1' }, { id: 'raw-2' }]));
+  process.exit(0);
+}
 process.stderr.write('plain failure text');
 process.exit(1);
