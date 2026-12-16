@@ -1,8 +1,12 @@
-# Scheduled run instructions
+# env0 daily status email
+
+This repository is operated entirely by AI — no human reads it, so there is no README; this file is the single source of truth. The scheduled cloud routine follows **Scheduled run instructions** below to build and send the daily email. Any agent changing the code should also read **Repository reference** further down.
+
+## Scheduled run instructions
 
 These instructions are for the scheduled routine that builds and sends the daily env0 status email. The routine prompt supplies the **recipient**. It may also give a time zone, tracked branch or title; those are passed as environment variables for this run only. Nothing from the routine prompt is ever written to the repository.
 
-## Steps
+### Steps
 
 1. **Install only if needed.** If `node_modules` is missing **and** `mjml` is not on `PATH`, run `npm ci --omit=dev`. The globally installed `env0` and `mjml` CLIs are the normal path.
 2. **Build the report.** Run:
@@ -36,10 +40,99 @@ These instructions are for the scheduled routine that builds and sends the daily
 
 5. Confirm `send_message` returned a message ID, then stop.
 
-## Rules
+### Rules
 
 - Send **exactly one** email per run: either the report or the failure notice, never both, never retries that produce duplicates. If the send itself fails, report the failure in the session output; do not send again.
 - **Never** commit, push, create branches, or modify any file tracked in this repository during a scheduled run. Writing to the untracked `out/` directory is expected.
 - **Never** run mutating env0 commands (`deploy`, `destroy`, `approve`, `cancel`, `abort`, `archive`, `create`, `tag set`, `ttl`, `api-key create|revoke`, or similar). Only `node src/main.mjs` talks to env0.
 - **Never** inspect, print or echo credentials, request headers or environment variables, including in the failure email.
 - Do not modify the report output or retry the build with different settings to "fix" a failure. Report the failure as described above.
+
+## Repository reference
+
+For agents editing or operating this repo. The tool only reads env0 data (through the env0 CLI) and writes `out/email.html`, `out/email.txt`, and `out/summary.json`; sending is the caller's job. It reports which deployments are waiting for approval and which active environments are not tracking the target branch (`main` by default).
+
+### env0 CLI — must be the current Go 2.x (2.7.0+)
+
+The report needs the **Go-based env0 CLI, version 2.7.0 or newer**: `brew install env0/tap/env0`, or `npm install -g @env0/cli@2.7.2` (pin an explicit version). npm footguns:
+
+- `@env0/cli@latest` is the **deprecated Node 1.x** (deploy-only; it has no `environment list`). A bare `npm install -g @env0/cli` installs that.
+- `npm update -g @env0/cli` **downgrades** a 2.x install back to 1.x.
+- An npm global is **frozen at install time** and never auto-upgrades, so `@2` installed long ago stays on an old 2.x.
+
+**Why the version matters:** older 2.x CLIs embed a fat `latestDeploymentLog` object in every `environment list` record. For a large org that pushes the single `environment list` response past env0's 6 MB API cap; the CLI exits 2 (`user_input`) and the build fails with "The response is larger than the 6 MB limit" — which does not look like a version problem. Current 2.7.x returns slim records (`latestDeployment: { id, status }`), a few hundred KB for the whole org. **If a scheduled run fails on the 6 MB error, check `env0 version` in the environment and upgrade the CLI.** `ENV0_BIN` overrides the binary path.
+
+### Dependencies
+
+- **Node.js 22+**.
+- **`mjml` 5.4.1** (pinned) renders the HTML. The report spawns the `mjml` CLI — global in the scheduled environment, `node_modules/.bin/mjml` locally. `MJML_BIN` overrides the path.
+- **`cssnano`** is a direct dependency because mjml's minifier (htmlnano) needs it to minify CSS but does not install it itself; without it a clean `npm ci` makes the render step fail with an "install cssnano" error. The scheduled environment's global mjml resolves cssnano on its own, so this dependency mainly keeps local and CI `npm ci && npm test` working.
+
+### Configuration
+
+All values that differ between runs come from environment variables; none are stored in the repo.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ENV0_ORGANIZATION_ID` | required | Organization to report on |
+| `ENV0_API_KEY_ID`, `ENV0_API_KEY_SECRET` | required by the CLI | env0 API key, read by the env0 CLI (never by this tool) |
+| `REPORT_TRACKED_BRANCH` | `main` | Branch environments should track |
+| `REPORT_TIMEZONE` | `UTC` | IANA time zone for displayed times |
+| `REPORT_TITLE` | `env0 daily status` | Heading and subject prefix |
+| `REPORT_MAX_ROWS` | `50` | Per-section row cap (lowered automatically to respect the size limit) |
+| `ENV0_APP_URL` | unset | Base URL of the env0 web app (e.g. `https://app.env0.com`); when set, environment names become links |
+| `ENV0_BIN`, `MJML_BIN` | unset | Override the two CLI binary paths |
+
+### Exit codes
+
+| Exit | Meaning |
+|---|---|
+| `0` | Report built |
+| `2` | env0 authentication failure |
+| `3` | Data incomplete: the environment list was truncated, or more than 10% of per-environment lookups failed |
+| `1` | Anything else (configuration error, CLI missing or too old, compile failure, …) |
+
+On failure a single reason line goes to stderr. The tool never prints environment variables or request headers.
+
+### How data is collected
+
+Read-only CLI calls, each spawned with an argument array (never through a shell):
+
+1. `env0 environment list --all -o compact --organization <id>` — one call. Exit 3 if `page.truncated` is true. The result is filtered to **active** environments (`isArchived` false and `status` not `INACTIVE`); archived and inactive ones are dropped and never reported. `environment list` does not return workflow sub-environments, so they are out of scope.
+2. `env0 project list --organization <id>` — one call, to resolve project names and parents. On failure, project IDs are shown and a warning is added.
+3. `env0 deployment get <latestDeployment.id>` — one per active environment, five at a time, with one retry on a transient error.
+4. `env0 template get <templateId>` — only for deployments with no revision of their own, five at a time.
+
+An org with ~170 active environments takes roughly 20–25 seconds.
+
+**Which revision an environment deploys** — the first of these that is set: (1) the latest deployment's own `blueprintRevision`, (2) the template's `revision`, (3) the repository default, which the API does not expose and is **assumed to be `main`**.
+
+### Record shapes the report depends on
+
+The CLI wraps every response in `{ "apiVersion": "0.1", "data": ... }`; list commands add `"page": { "truncated": false }`. The report reads the **slim** 2.x record shapes:
+
+- `environment list` entry: `{ id, name, projectId, status, isArchived, latestDeployment: { id, status } }`. An older CLI's fat `latestDeploymentLog` per record is the 6 MB trap described above.
+- `deployment get`: `{ id, status, type, blueprintId, blueprintRevision, createdAt, finishedAt }`. `blueprintRevision` is **omitted** when unset (`null` and `""` are treated the same). `type` is `deploy` or `destroy`.
+- `template get`: `{ id, revision }` — used only when a deployment has no revision of its own.
+- `project list` entry: `{ id, name, parentProjectId }` — shown as `parent / child`, since sub-project names repeat across parents.
+
+### Safety
+
+- Runs only an allowlist of read commands (`environment list`, `project list`, `deployment get`, `template get`) and refuses anything else, even if the API key could do more.
+- Never reads, prints or logs credentials or environment variables. Every API string is HTML-escaped before it goes into markup; the email loads no external fonts, images or scripts.
+
+### Layout
+
+```
+src/collect.mjs    env0 CLI calls (spawned without a shell), envelope parsing, active-env filter, exit codes
+src/classify.mjs   pure classification into the three sections
+src/render.mjs     MJML generation, compile (strict validation), size guard, plain text
+src/format.mjs     escaping, durations, relative ages, dates
+src/config.mjs     environment variable parsing and validation
+src/main.mjs       orchestration and exit codes
+src/preview.mjs    renders the fixture preview (out/preview.html, out/preview.txt) without calling env0
+templates/         report.mjml and section.mjml
+test/              node:test suites (run: npm test) and synthetic fixtures
+```
+
+MIT licensed (see LICENSE).
