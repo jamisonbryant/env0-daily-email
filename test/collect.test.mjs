@@ -100,6 +100,25 @@ test('collectSnapshot only looks up active environments and only fetches templat
   assert.ok(calls.every((c) => /^(environment list|project list|deployment get|template get)/.test(c)));
 });
 
+test('collectSnapshot drops archived and inactive environments from the snapshot', async () => {
+  const envs = [
+    { id: 'env-a', name: 'a', projectId: 'p', status: 'ACTIVE', isArchived: false, latestDeployment: { id: 'dep-a', status: 'SUCCESS' } },
+    { id: 'env-b', name: 'b', projectId: 'p', status: 'ACTIVE', isArchived: true, latestDeployment: { id: 'dep-b', status: 'SUCCESS' } },
+    { id: 'env-c', name: 'c', projectId: 'p', status: 'INACTIVE', isArchived: false, latestDeployment: { id: 'dep-c', status: 'SUCCESS' } },
+  ];
+  const run = fakeRun({
+    'environment list': { data: envs, page: { truncated: false } },
+    'project list': { data: [] },
+    'deployment get dep-a': { data: { id: 'dep-a', blueprintRevision: 'main' } },
+  });
+  const snap = await collectSnapshot({ organizationId: 'org', run });
+  assert.deepEqual(
+    snap.environments.map((e) => e.id),
+    ['env-a'],
+    'archived and inactive environments must not be in the snapshot',
+  );
+});
+
 test('collectSnapshot records failed deployment lookups instead of aborting', async () => {
   const run = fakeRun({
     'environment list': { data: ENVS, page: { truncated: false } },

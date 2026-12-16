@@ -140,7 +140,10 @@ export async function collectSnapshot({ organizationId, concurrency = 5, run = r
     throw new IncompleteDataError('env0 environment list was truncated (page.truncated is true); refusing to report on partial data');
   }
   if (!Array.isArray(list.data)) throw new IncompleteDataError('env0 environment list returned no data array');
-  const environments = list.data;
+  // Archived and inactive environments are returned by `environment list` but never
+  //   appear in the report, so drop them here: the snapshot carries only the active
+  //   environments the report uses, and no downstream step has to re-filter them out.
+  const environments = list.data.filter(isActiveEnvironment);
 
   let projects = null;
   try {
