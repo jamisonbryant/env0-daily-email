@@ -3,7 +3,7 @@
 //
 // A snapshot is what collect.mjs gathers, in the shapes the env0 CLI returns:
 // {
-//   environments: [...],          // `environment list` data
+//   environments: [...],          // active environments (`environment list`, archived/inactive dropped)
 //   projects: [...] | null,       // `project list` data, or null if unavailable
 //   deployments: { [id]: {...} }, // `deployment get` data, keyed by deployment id
 //   templates: { [id]: {...} },   // `template get` data, keyed by template id
